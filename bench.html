@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Azul — RL search bot vs heuristic-v2</title>
+<style>
+  body { font: 16px/1.5 system-ui, -apple-system, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1d2430; }
+  h1 { font-size: 1.4rem; } .muted { color: #5b6472; font-size: .92rem; }
+  button { font: inherit; padding: .5rem 1rem; border-radius: 8px; border: 1px solid #2b5797; background: #2b5797; color: white; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: .75rem; margin: 1.25rem 0; }
+  .stat { border: 1px solid #dde3ea; border-radius: 10px; padding: .75rem; }
+  .stat b { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: .9rem; }
+  td, th { border-bottom: 1px solid #eef1f4; padding: .3rem .5rem; text-align: right; } th:first-child, td:first-child { text-align: left; }
+  label { margin-right: 1rem; } input { width: 6rem; font: inherit; }
+</style>
+</head>
+<body>
+<h1>RL search bot vs heuristic-v2</h1>
+<p class="muted">Both bots play on the original <code>azul_ai</code> engine with the original <code>heuristic-v2</code> code, running
+in your browser (Pyodide). The RL bot (network + round-bounded search, WebAssembly) only receives public information:
+boards, factories, center and the bag composition — never the bag order or the random state. Each tile seed is played
+twice with seats swapped, seeded exactly like <code>azul_ai.evaluation.evaluate_matchup</code>.</p>
+<p><label>Pairs <input id="pairs" type="number" value="50" min="1"></label>
+<label>First seed <input id="seed" type="number" value="700000000"></label>
+<label>Search steps <input id="sims" type="number" value="1024" min="1"></label>
+<button id="go" disabled>Loading…</button></p>
+<div class="stats">
+  <div class="stat">RL wins<b id="w">0</b></div><div class="stat">Draws<b id="d">0</b></div>
+  <div class="stat">v2 wins<b id="l">0</b></div><div class="stat">Avg margin<b id="m">–</b></div>
+</div>
+<p id="status" class="muted"></p>
+<table><thead><tr><th>Seed</th><th>RL first</th><th>RL second</th></tr></thead><tbody id="rows"></tbody></table>
+<script src="./local-api.js"></script>
+<script>
+(async () => {
+  const $ = (id) => document.getElementById(id);
+  const web = await window.azulReady;
+  $("go").disabled = false; $("go").textContent = "Run";
+  $("go").onclick = async () => {
+    $("go").disabled = true; $("rows").innerHTML = "";
+    let w = 0, d = 0, l = 0, margin = 0, n = 0;
+    const pairs = +$("pairs").value, seed0 = +$("seed").value, sims = +$("sims").value, t0 = performance.now();
+    for (let i = 0; i < pairs; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+      const res = JSON.parse(web.play_pair(seed0 + i, sims));
+      const cell = ([o, m]) => `${o > 0 ? "win" : o < 0 ? "loss" : "draw"} ${m >= 0 ? "+" : ""}${m}`;
+      for (const [o, m] of res) { if (o > 0) w++; else if (o < 0) l++; else d++; margin += m; n++; }
+      $("w").textContent = w; $("d").textContent = d; $("l").textContent = l; $("m").textContent = (margin / n).toFixed(1);
+      $("rows").insertAdjacentHTML("afterbegin", `<tr><td>${seed0 + i}</td><td>${cell(res[0])}</td><td>${cell(res[1])}</td></tr>`);
+      $("status").textContent = `${n} games, RL win rate ${(100 * (w + d / 2) / n).toFixed(1)}%, ${((performance.now() - t0) / n / 1000).toFixed(2)} s per game`;
+    }
+    $("go").disabled = false;
+  };
+})();
+</script>
+</body>
+</html>
