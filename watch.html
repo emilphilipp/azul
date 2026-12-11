@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Azul AI — Watch two bots</title>
+<link rel="stylesheet" href="./styles.css" />
+<style>
+  .watch-controls { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: end; }
+  .watch-controls .field { min-width: 140px; }
+  .watch-controls .buttons { display: flex; gap: 8px; }
+  .watch-controls input[type=range] { width: 140px; }
+  .tally { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+  .tally div { border: 1px solid rgba(32, 58, 60, .1); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+  .tally b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .last-move { font-size: 13px; min-height: 2.6em; }
+  .factory-card.just-taken-from { outline: 2px solid #c9a23a; outline-offset: 1px; }
+  .topbar-right a { color: inherit; font-size: 13px; text-decoration: none; margin-left: 12px; }
+  .topbar-right a:hover { text-decoration: underline; }
+  .check { display: flex; gap: 6px; align-items: center; font-size: 13px; }
+  @media (max-width: 760px) { .tally { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body class="game-active">
+<div class="app-shell">
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Azul AI home">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span>azul<span class="brand-ai">AI</span></span>
+    </a>
+    <div class="topbar-right"><a href="./">Play</a><a href="./bench.html">Benchmark</a></div>
+  </header>
+  <main>
+    <section class="setup-card" style="display:block">
+      <div class="setup-heading"><div><p class="eyebrow">SPECTATOR</p><h2>Watch two bots play</h2></div></div>
+      <div class="watch-controls">
+        <label class="field"><span>Player 1</span><select id="bot0"></select></label>
+        <label class="field"><span>Player 2</span><select id="bot1"></select></label>
+        <label class="field"><span>Search steps (RL bot)</span><select id="sims">
+          <option>128</option><option>512</option><option selected>1024</option><option>4096</option></select></label>
+        <label class="field"><span>Speed</span><input id="speed" type="range" min="0" max="1500" step="50" value="700" /></label>
+        <div class="buttons">
+          <button id="start" class="primary-button" disabled>Loading…</button>
+          <button id="pause" class="quiet-button" disabled>Pause</button>
+          <button id="stepbtn" class="quiet-button" disabled>Step</button>
+        </div>
+        <label class="check"><input id="auto" type="checkbox" checked /> Keep playing, swapping seats each game</label>
+      </div>
+      <div class="tally" id="tally"></div>
+      <p class="recording-notice">Both bots run in your browser on the original <code>azul_ai</code> engine. Each game gets a fresh secret seed.
+        The RL bot sees only public information (boards, displays, bag composition).</p>
+    </section>
+
+    <section id="game-view" class="game-view" hidden>
+      <div class="game-heading">
+        <div class="round-label"><span class="round-dot"></span><span id="round-label">Round 1</span></div>
+        <div id="turn-banner" class="turn-banner bot-turn"></div>
+      </div>
+      <div class="game-layout">
+        <aside class="supply-panel panel">
+          <div class="panel-heading"><div><p class="eyebrow">SHARED SUPPLY</p><h2>Factories &amp; center</h2></div></div>
+          <div id="factory-list" class="factory-list"></div>
+        </aside>
+        <section class="boards-panel panel">
+          <div class="panel-heading boards-heading"><div><p class="eyebrow">PLAYER BOARDS</p><h2 id="matchup"></h2></div>
+            <span id="action-count" class="action-count"></span></div>
+          <div id="player-boards" class="player-boards"></div>
+        </section>
+      </div>
+      <div class="lower-layout">
+        <section class="action-panel panel">
+          <div class="panel-heading"><div><p class="eyebrow">LAST MOVE</p></div></div>
+          <div id="last-move" class="move-instructions last-move"></div>
+        </section>
+        <details class="history-panel panel" open>
+          <summary class="panel-heading history-heading"><div><p class="eyebrow">MATCH LOG</p><h2>Recent turns</h2></div></summary>
+          <ol id="history-list" class="history-list"></ol>
+        </details>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="./config.js"></script>
+<script src="./local-api.js"></script>
+<script>
+(async () => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const NICE = { alphazero: "AlphaZero", "heuristic-v2": "Heuristic v2", heuristic: "Heuristic v1", random: "Random" };
+  const nice = (n) => NICE[n] || n;
+  const PENALTIES = [-1, -1, -2, -2, -2, -3, -3];
+  let COLORS = ["blue", "yellow", "red", "black", "teal"];
+  const cc = (c) => "tile-" + c;
+  const title = (c) => c.charAt(0).toUpperCase() + c.slice(1);
+  const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+
+  let web = null, view = null, running = false, timer = null, gameNo = 0;
+  const tally = {};  // bot label -> {wins, games, points}
+
+  function supply() {
+    const last = view.last && view.last.action;
+    const sources = view.factories.map((counts, i) => ({ i, counts, label: "Factory " + (i + 1) }));
+    sources.push({ i: 5, counts: view.center, label: "Center", center: true });
+    return sources.map((s) => {
+      const marker = s.center
+        ? `<span class="center-marker${view.first_player_marker_in_center ? "" : " absent"}"><span class="marker-token"></span> first player</span>`
+        : `<span class="factory-number">${s.i + 1} / 5</span>`;
+      const tiles = s.counts.map((n, c) => n > 0
+        ? `<span class="source-tile ${cc(COLORS[c])}" title="${n} ${title(COLORS[c])}"><span>${n}</span></span>`
+        : `<span class="zero-tile">0</span>`).join("");
+      const took = last && last.source === s.i ? " just-taken-from" : "";
+      return `<div class="factory-card${took}${s.center ? " center-card" : ""}${s.counts.some((n) => n) ? " has-tiles" : ""}"><div class="factory-top"><span>${s.label}</span>${marker}</div><div class="factory-colors">${tiles}</div></div>`;
+    }).join("");
+  }
+
+  function wall(p) {
+    const cells = [];
+    p.wall.forEach((row, r) => row.forEach((placed, c) => {
+      const color = placed !== null ? placed : COLORS[(c - r + 5) % 5];
+      cells.push(`<span class="wall-cell ${cc(color)} ${placed !== null ? "filled-wall" : "empty-wall"}"></span>`);
+    }));
+    return `<div class="wall-grid">${cells.join("")}</div>`;
+  }
+
+  function lines(p) {
+    return p.pattern_lines.map((line, r) => {
+      const slots = [];
+      for (let k = 0; k < line.capacity; k++) slots.push(k < line.tiles.length
+        ? `<span class="line-slot filled-slot ${cc(line.tiles[k])}"></span>` : `<span class="line-slot"></span>`);
+      return `<div class="pattern-row"><span class="line-label">${r + 1}</span><span class="line-slots">${slots.join("")}</span><span class="line-capacity">${line.tiles.length}/${line.capacity}</span></div>`;
+    }).join("");
+  }
+
+  function floor(p) {
+    const items = (p.marker_on_floor ? [{ marker: true }] : []).concat(p.floor_tiles.map((color) => ({ color })));
+    const cells = PENALTIES.map((pen, i) => {
+      const it = items[i];
+      if (!it) return `<span class="floor-space">${pen}</span>`;
+      if (it.marker) return `<span class="floor-space floor-marker">1</span>`;
+      return `<span class="floor-space floor-filled ${cc(it.color)}"></span>`;
+    });
+    const pen = PENALTIES.slice(0, Math.min(items.length, 7)).reduce((a, b) => a + b, 0);
+    return `<div class="floor-section"><div class="floor-header"><span>Floor line</span><span class="penalty-total">${items.length ? pen + " points" : "clear"}</span></div><div class="floor-spaces">${cells.join("")}</div></div>`;
+  }
+
+  function boards() {
+    const winners = new Set((view.result && view.result.winners) || []);
+    return view.players.map((p) => {
+      const cls = ["player-card"];
+      if (!view.game_over && view.current_player === p.index) cls.push("active-player");
+      if (winners.has(p.index)) cls.push("winner-player");
+      const starts = view.starting_player === p.index ? " · starts" : "";
+      return `<article class="${cls.join(" ")}"><div class="player-card-heading"><div class="player-label">Player ${p.index + 1}<span class="player-role">${esc(nice(view.names[p.index]))}${starts}</span></div><div class="player-score">${p.score}<small>pts</small></div></div><div class="board-main"><div><p class="board-subtitle">Wall</p>${wall(p)}</div><div><p class="board-subtitle">Pattern lines</p><div class="line-list">${lines(p)}</div></div></div>${floor(p)}</article>`;
+    }).join("");
+  }
+
+  function labels() {
+    const [a, b] = view.names;
+    return a === b ? [nice(a) + " (P1)", nice(b) + " (P2)"] : [nice(a), nice(b)];
+  }
+
+  function renderTally() {
+    const keys = Object.keys(tally);
+    if (!keys.length) { $("tally").innerHTML = ""; return; }
+    const games = tally[keys[0]].games;
+    const cells = keys.map((k) => `<div>${esc(k)} wins<b>${tally[k].wins}</b>${games ? (100 * tally[k].wins / games).toFixed(0) + "% of " + games : ""}</div>`);
+    const draws = games - keys.reduce((s, k) => s + tally[k].wins, 0);
+    cells.push(`<div>Draws<b>${draws}</b></div>`);
+    if (keys.length === 2) {
+      const m = (tally[keys[0]].points - tally[keys[1]].points) / Math.max(games, 1);
+      cells.push(`<div>Avg margin (${esc(keys[0])})<b>${m >= 0 ? "+" : ""}${m.toFixed(1)}</b></div>`);
+    }
+    $("tally").innerHTML = cells.join("");
+  }
+
+  function render() {
+    $("game-view").hidden = false;
+    $("round-label").textContent = view.game_over ? "Game complete" : "Round " + view.round_number;
+    $("action-count").textContent = view.total_actions + " actions";
+    $("matchup").textContent = `${nice(view.names[0])} vs ${nice(view.names[1])} · game ${gameNo}`;
+    const banner = $("turn-banner");
+    if (view.game_over && view.result) {
+      const w = view.result.winners, s = view.result.final_scores;
+      banner.className = "turn-banner finished";
+      banner.textContent = (w.length === 2 ? "Draw" : nice(view.names[w[0]]) + " won") + ` ${s[0]}–${s[1]}`;
+    } else {
+      banner.className = "turn-banner bot-turn";
+      banner.textContent = nice(view.names[view.current_player]) + " to move";
+    }
+    $("factory-list").innerHTML = supply();
+    $("player-boards").innerHTML = boards();
+    $("last-move").textContent = view.last ? view.last.message : "The first move is coming.";
+    $("history-list").innerHTML = view.history.slice().reverse().map((e) =>
+      `<li class="history-item"><span class="history-player">P${e.player + 1}</span><span>${esc(e.message)}</span></li>`).join("");
+  }
+
+  function finishGame() {
+    const [l0, l1] = labels(), s = view.result.final_scores, w = view.result.winners;
+    for (const [i, l] of [[0, l0], [1, l1]]) {
+      tally[l] = tally[l] || { wins: 0, games: 0, points: 0 };
+      tally[l].games += 1; tally[l].points += s[i];
+      if (w.length === 1 && w[0] === i) tally[l].wins += 1;
+    }
+    renderTally();
+  }
+
+  function newGame() {
+    gameNo += 1;
+    view = JSON.parse(web.watch_new($("bot0").value, $("bot1").value, $("bot0").value === $("bot1").value ? (gameNo + 1) % 2 : 0, +$("sims").value));
+    COLORS = view.colors;
+    render();
+  }
+
+  function tick() {
+    timer = null;
+    if (!running) return;
+    if (view.game_over || view.truncated) {
+      if (!$("auto").checked) { setRunning(false); return; }
+      if ($("bot0").value !== $("bot1").value) {   // swap seats each game for a fair series
+        const a = $("bot0").value; $("bot0").value = $("bot1").value; $("bot1").value = a;
+      }
+      newGame();
+    } else {
+      view = JSON.parse(web.watch_step());
+      render();
+      if (view.game_over && view.result) finishGame();
+    }
+    const wait = view.game_over ? Math.max(1500, 2 * +$("speed").value) : 1500 - +$("speed").value;
+    timer = setTimeout(tick, wait);
+  }
+
+  function setRunning(on) {
+    running = on;
+    $("pause").textContent = on ? "Pause" : "Resume";
+    $("pause").disabled = !view;
+    $("stepbtn").disabled = on || !view || view.game_over;
+    if (on && !timer) timer = setTimeout(tick, 50);
+  }
+
+  web = await window.azulReady;
+  const bots = ["alphazero", "heuristic-v2", "heuristic", "random"];
+  for (const [id, def] of [["bot0", "alphazero"], ["bot1", "heuristic-v2"]]) {
+    $(id).innerHTML = bots.map((b) => `<option value="${b}"${b === def ? " selected" : ""}>${nice(b)}</option>`).join("");
+  }
+  for (const id of ["bot0", "bot1"]) $(id).onchange = () => { for (const k in tally) delete tally[k]; renderTally(); };
+  $("start").disabled = false; $("start").textContent = "New series";
+  $("start").onclick = () => {
+    for (const k in tally) delete tally[k];
+    renderTally(); gameNo = 0; clearTimeout(timer); timer = null;
+    newGame(); setRunning(true);
+  };
+  $("pause").onclick = () => setRunning(!running);
+  $("stepbtn").onclick = () => {
+    if (!view || view.game_over) return;
+    view = JSON.parse(web.watch_step()); render();
+    if (view.game_over && view.result) finishGame();
+    $("stepbtn").disabled = view.game_over;
+  };
+})();
+</script>
+</body>
+</html>
